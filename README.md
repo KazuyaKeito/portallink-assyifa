@@ -3,6 +3,7 @@
 Struktur:
 - public/index.html -> halaman portal
 - api/config.js     -> API /api/config (baca publik, tulis hanya admin)
+- api/scores.js     -> API /api/scores (papan skor 10 besar; hapus hanya admin)
 - vercel.json, package.json (tanpa dependency)
 
 Cara deploy:
@@ -20,3 +21,12 @@ Cara deploy:
 
 Catatan: tidak ada password bawaan di kode. Jika ADMIN_PASSWORD belum diisi,
 login admin akan selalu ditolak.
+
+Papan skor 10 besar:
+- Game Snake, Bean, dan Cat punya papan skor sendiri (disimpan di Redis yang sama, key portal_scores_<game>).
+- Saat game over dan skor masuk 10 besar, pemain diminta mengisi nama. Skor di luar 10 besar otomatis terhapus.
+- Admin melihat tombol 🗑️ di tiap baris skor dan tombol "Hapus semua skor".
+- Tidak ada dependensi baru dan tidak ada perubahan di vercel.json / package.json.
+
+Password admin: isi variabel ADMIN_PASSWORD di Vercel (Settings > Environment Variables),
+lalu Redeploy. Jangan menuliskannya di source code.
