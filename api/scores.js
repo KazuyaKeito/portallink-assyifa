@@ -1,34 +1,70 @@
 import { timingSafeEqual, randomUUID } from "node:crypto";
 
 // Papan skor 10 besar per game, disimpan di Upstash Redis (database yang sama dengan config.js).
-// GET    /api/scores?game=snake  -> publik, baca 10 besar (tanpa ?game= : semua game)
+// GET    /api/scores?game=snake  -> publik, baca 10 besar (tanpa ?game= : semua game, 1x panggilan Redis)
 // POST   /api/scores             -> publik, kirim {game, name, score}; hanya disimpan bila masuk 10 besar
 // DELETE /api/scores             -> khusus admin, {game, id} hapus satu skor atau {game, all:true} hapus semua
 const DB_URL = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
 const DB_TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
 const PREFIX = "portal_scores_";
 const MAX = 10;
+const DB_TIMEOUT = 4500; // ms: jangan biarkan request menggantung sampai batas Vercel
 // Batas skor wajar per game (pagar sederhana terhadap kiriman palsu)
 const CAP = { snake: 384, bean: 10000, cat: 100000 };
+const isGame = (g) => typeof g === "string" && Object.hasOwn(CAP, g); // "constructor" dsb. ditolak
 
 const same = (a, b) => {
   const x = Buffer.from(String(a || "")), y = Buffer.from(String(b || ""));
   return x.length === y.length && timingSafeEqual(x, y);
 };
-const redis = (path, opts = {}) =>
-  fetch(DB_URL + path, { ...opts, headers: { Authorization: "Bearer " + DB_TOKEN } });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Request ke Redis dengan batas waktu + 1x ulang untuk gangguan jaringan / 5xx sesaat.
+// (Aman diulang: GET, MGET, dan SET bersifat idempoten.)
+async function redis(path, opts = {}) {
+  let last;
+  for (let i = 0; i < 2; i++) {
+    try {
+      const r = await fetch(DB_URL + path, {
+        ...opts,
+        headers: { Authorization: "Bearer " + DB_TOKEN },
+        signal: AbortSignal.timeout(DB_TIMEOUT),
+      });
+      if (r.status >= 500 && i === 0) { last = new Error("db " + r.status); await sleep(150); continue; }
+      return r;
+    } catch (e) {
+      last = e;
+      if (i === 0) await sleep(150);
+    }
+  }
+  throw last || new Error("db");
+}
+
+const parse = (s) => {
+  if (!s) return [];
+  try {
+    const a = JSON.parse(s);
+    return Array.isArray(a) ? a : [];
+  } catch {
+    return [];
+  }
+};
 
 async function load(game) {
   const r = await redis("/get/" + PREFIX + game);
   if (!r.ok) throw new Error("db");
   const j = await r.json();
-  if (!j.result) return [];
-  try {
-    const a = JSON.parse(j.result);
-    return Array.isArray(a) ? a : [];
-  } catch {
-    return [];
-  }
+  return parse(j.result);
+}
+// Semua game sekaligus dalam SATU round-trip (sebelumnya 3 panggilan berurutan).
+async function loadAll() {
+  const names = Object.keys(CAP);
+  const r = await redis("/mget/" + names.map((g) => PREFIX + g).join("/"));
+  if (!r.ok) throw new Error("db");
+  const j = await r.json();
+  const out = {};
+  names.forEach((g, i) => (out[g] = parse(Array.isArray(j.result) ? j.result[i] : null)));
+  return out;
 }
 async function store(game, list) {
   const r = await redis("/set/" + PREFIX + game, { method: "POST", body: JSON.stringify(list) });
@@ -51,13 +87,15 @@ export default async function handler(req, res) {
 
   if (req.method === "GET") {
     const game = new URL(req.url, "http://x").searchParams.get("game");
-    const names = game ? [game] : Object.keys(CAP);
-    if (game && !(game in CAP)) return res.status(400).json({ error: "game tidak dikenal" });
-    const out = {};
-    for (const g of names) {
-      try { out[g] = hasDb ? await load(g) : []; } catch { out[g] = []; }
+    if (game && !isGame(game)) return res.status(400).json({ error: "game tidak dikenal" });
+    try {
+      if (game) return res.status(200).json({ game, scores: hasDb ? await load(game) : [] });
+      const all = hasDb ? await loadAll() : Object.fromEntries(Object.keys(CAP).map((g) => [g, []]));
+      return res.status(200).json({ scores: all });
+    } catch {
+      const empty = Object.fromEntries(Object.keys(CAP).map((g) => [g, []]));
+      return res.status(200).json(game ? { game, scores: [] } : { scores: empty });
     }
-    return res.status(200).json(game ? { game, scores: out[game] } : { scores: out });
   }
 
   if (req.method === "POST") {
@@ -65,7 +103,7 @@ export default async function handler(req, res) {
     const body = readBody(req);
     if (!body) return res.status(400).json({ error: "bad json" });
     const game = String(body.game || "");
-    if (!(game in CAP)) return res.status(400).json({ error: "game tidak dikenal" });
+    if (!isGame(game)) return res.status(400).json({ error: "game tidak dikenal" });
     const score = body.score;
     if (!Number.isInteger(score) || score < 1 || score > CAP[game])
       return res.status(400).json({ error: "skor tidak valid" });
@@ -74,6 +112,10 @@ export default async function handler(req, res) {
 
     try {
       const list = rank(await load(game));
+      // Kiriman ganda (mis. browser mengulang request yang timeout) tidak dicatat dua kali
+      const dup = list.find((e) => e.name === name && e.score === score && Date.now() - e.ts < 30000);
+      if (dup)
+        return res.status(200).json({ ok: true, saved: true, id: dup.id, rank: list.indexOf(dup) + 1, scores: list });
       // Hanya masuk bila 10 besar belum penuh atau skor mengalahkan peringkat terakhir
       if (list.length >= MAX && score <= list[list.length - 1].score)
         return res.status(200).json({ ok: true, saved: false, scores: list });
@@ -87,11 +129,11 @@ export default async function handler(req, res) {
   }
 
   if (req.method === "DELETE") {
-    if (!authed) return res.status(401).json({ error: "unauthorized" });
+    if (!authed) { await sleep(400); return res.status(401).json({ error: "unauthorized" }); }
     if (!hasDb) return res.status(503).json({ error: "database belum dihubungkan" });
     const body = readBody(req);
     const game = body && String(body.game || "");
-    if (!body || !(game in CAP)) return res.status(400).json({ error: "bad request" });
+    if (!body || !isGame(game)) return res.status(400).json({ error: "bad request" });
     try {
       const list = body.all === true ? [] : (await load(game)).filter((e) => e.id !== String(body.id || ""));
       await store(game, rank(list));

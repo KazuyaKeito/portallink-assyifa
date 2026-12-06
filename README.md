@@ -30,3 +30,23 @@ Papan skor 10 besar:
 
 Password admin: isi variabel ADMIN_PASSWORD di Vercel (Settings > Environment Variables),
 lalu Redeploy. Jangan menuliskannya di source code.
+
+---
+
+## Pembaruan (optimasi, karakter game CSS, database)
+
+File yang berubah: `public/index.html`, `api/config.js`, `api/scores.js`, `README.md`.
+Tidak berubah: `vercel.json`, `package.json`, `.git`, struktur folder. Tidak ada dependensi baru, tidak ada secret di kode.
+
+Performa:
+- Tidak ada lagi animasi yang memicu repaint layar penuh (gradasi body, blur 60px, backdrop-filter, teks gradasi).
+- Satu loop latar yang hemat (sprite gelembung, 30 fps, berhenti saat tab tersembunyi / saat bermain / saat layar masuk).
+- Kursor & efek klik hanya berjalan selama ada partikel. Skor terbaik di-cache (tidak lagi membaca localStorage tiap frame).
+- Render kartu tidak diulang bila data server tidak berubah. Polling berhenti saat tab tidak aktif.
+- Mode hemat otomatis bila perangkat lemah (bisa diubah lewat tombol di footer).
+
+Database:
+- Semua panggilan Redis punya batas waktu (4,5 dtk) dan 1x ulang otomatis.
+- GET /api/config di-cache CDN Vercel 10 dtk (admin selalu mendapat data terbaru). GET /api/scores semua game = 1 panggilan Redis (sebelumnya 3 berurutan).
+- Saran Vercel: Project Settings > Functions > Function Region = Singapore (sin1), dan buat database Upstash di region Singapore juga.
+- Pengiriman skor ganda (akibat retry) tidak tercatat dua kali; nama game tak dikenal (mis. "constructor") ditolak.
