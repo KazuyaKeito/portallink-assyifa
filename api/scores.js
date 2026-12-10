@@ -3,15 +3,30 @@ import { timingSafeEqual, randomUUID } from "node:crypto";
 // Papan skor 10 besar per game, disimpan di Upstash Redis (database yang sama dengan config.js).
 // GET    /api/scores?game=snake  -> publik, baca 10 besar (tanpa ?game= : semua game, 1x panggilan Redis)
 // POST   /api/scores             -> publik, kirim {game, name, score}; hanya disimpan bila masuk 10 besar
+//                                   (game waktu: score = milidetik, 10 tercepat; di luar 10 otomatis terhapus)
 // DELETE /api/scores             -> khusus admin, {game, id} hapus satu skor atau {game, all:true} hapus semua
 const DB_URL = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
 const DB_TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
 const PREFIX = "portal_scores_";
 const MAX = 10;
 const DB_TIMEOUT = 4500; // ms: jangan biarkan request menggantung sampai batas Vercel
-// Batas skor wajar per game (pagar sederhana terhadap kiriman palsu)
-const CAP = { snake: 384, bean: 10000, cat: 100000 };
-const isGame = (g) => typeof g === "string" && Object.hasOwn(CAP, g); // "constructor" dsb. ditolak
+// Aturan tiap game (pagar sederhana terhadap kiriman palsu):
+//  - skor biasa: makin BESAR makin baik, batas wajar min..max
+//  - asc:true  : game berbasis WAKTU (milidetik), makin KECIL makin baik
+//    chess  = waktu menang catur tercepat
+//    memory = total waktu menamatkan semua level (3x3 sampai 10x10) Kartu Asmaul Husna
+const RULES = {
+  snake: { min: 1, max: 384 },
+  bean: { min: 1, max: 10000 },
+  cat: { min: 1, max: 100000 },
+  chess: { asc: true, min: 5000, max: 4 * 3600 * 1000 },
+  memory: { asc: true, min: 60000, max: 6 * 3600 * 1000 },
+};
+const GAME_KEYS = Object.keys(RULES);
+const isGame = (g) => typeof g === "string" && Object.hasOwn(RULES, g); // "constructor" dsb. ditolak
+const emptyAll = () => Object.fromEntries(GAME_KEYS.map((g) => [g, []]));
+// true bila skor `a` lebih baik dari skor `b` pada game tsb
+const better = (game, a, b) => (RULES[game].asc ? a < b : a > b);
 
 const same = (a, b) => {
   const x = Buffer.from(String(a || "")), y = Buffer.from(String(b || ""));
@@ -58,7 +73,7 @@ async function load(game) {
 }
 // Semua game sekaligus dalam SATU round-trip (sebelumnya 3 panggilan berurutan).
 async function loadAll() {
-  const names = Object.keys(CAP);
+  const names = GAME_KEYS;
   const r = await redis("/mget/" + names.map((g) => PREFIX + g).join("/"));
   if (!r.ok) throw new Error("db");
   const j = await r.json();
@@ -70,8 +85,8 @@ async function store(game, list) {
   const r = await redis("/set/" + PREFIX + game, { method: "POST", body: JSON.stringify(list) });
   if (!r.ok) throw new Error("db");
 }
-const rank = (list) =>
-  list.sort((a, b) => b.score - a.score || a.ts - b.ts).slice(0, MAX);
+const rank = (list, game) =>
+  list.sort((a, b) => (RULES[game].asc ? a.score - b.score : b.score - a.score) || a.ts - b.ts).slice(0, MAX);
 
 function readBody(req) {
   let b = req.body;
@@ -90,11 +105,10 @@ export default async function handler(req, res) {
     if (game && !isGame(game)) return res.status(400).json({ error: "game tidak dikenal" });
     try {
       if (game) return res.status(200).json({ game, scores: hasDb ? await load(game) : [] });
-      const all = hasDb ? await loadAll() : Object.fromEntries(Object.keys(CAP).map((g) => [g, []]));
+      const all = hasDb ? await loadAll() : emptyAll();
       return res.status(200).json({ scores: all });
     } catch {
-      const empty = Object.fromEntries(Object.keys(CAP).map((g) => [g, []]));
-      return res.status(200).json(game ? { game, scores: [] } : { scores: empty });
+      return res.status(200).json(game ? { game, scores: [] } : { scores: emptyAll() });
     }
   }
 
@@ -105,22 +119,22 @@ export default async function handler(req, res) {
     const game = String(body.game || "");
     if (!isGame(game)) return res.status(400).json({ error: "game tidak dikenal" });
     const score = body.score;
-    if (!Number.isInteger(score) || score < 1 || score > CAP[game])
+    if (!Number.isInteger(score) || score < RULES[game].min || score > RULES[game].max)
       return res.status(400).json({ error: "skor tidak valid" });
     const name = String(body.name || "").replace(/[\u0000-\u001f\u007f]/g, "").replace(/\s+/g, " ").trim().slice(0, 16);
     if (!name) return res.status(400).json({ error: "nama wajib diisi" });
 
     try {
-      const list = rank(await load(game));
+      const list = rank(await load(game), game);
       // Kiriman ganda (mis. browser mengulang request yang timeout) tidak dicatat dua kali
       const dup = list.find((e) => e.name === name && e.score === score && Date.now() - e.ts < 30000);
       if (dup)
         return res.status(200).json({ ok: true, saved: true, id: dup.id, rank: list.indexOf(dup) + 1, scores: list });
       // Hanya masuk bila 10 besar belum penuh atau skor mengalahkan peringkat terakhir
-      if (list.length >= MAX && score <= list[list.length - 1].score)
+      if (list.length >= MAX && !better(game, score, list[list.length - 1].score))
         return res.status(200).json({ ok: true, saved: false, scores: list });
       const entry = { id: randomUUID(), name, score, ts: Date.now() };
-      const next = rank([...list, entry]); // skor di luar 10 besar otomatis terhapus
+      const next = rank([...list, entry], game); // skor di luar 10 besar otomatis terhapus
       await store(game, next);
       return res.status(200).json({ ok: true, saved: true, id: entry.id, rank: next.findIndex((e) => e.id === entry.id) + 1, scores: next });
     } catch {
@@ -136,7 +150,7 @@ export default async function handler(req, res) {
     if (!body || !isGame(game)) return res.status(400).json({ error: "bad request" });
     try {
       const list = body.all === true ? [] : (await load(game)).filter((e) => e.id !== String(body.id || ""));
-      await store(game, rank(list));
+      await store(game, rank(list, game));
       return res.status(200).json({ ok: true, scores: list });
     } catch {
       return res.status(502).json({ error: "gagal menyimpan" });
